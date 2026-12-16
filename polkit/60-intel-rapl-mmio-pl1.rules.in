@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Mikatech-dev
+// Allow @USER@ to start/restart only intel-rapl-mmio-pl1.service; install.sh fills @USER@.
+
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("unit") == "intel-rapl-mmio-pl1.service" &&
+        (action.lookup("verb") == "start" || action.lookup("verb") == "restart") &&
+        subject.user == "@USER@") {
+        return polkit.Result.YES;
+    }
+});

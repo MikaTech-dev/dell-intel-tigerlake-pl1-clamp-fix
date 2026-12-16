@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Remove intel-rapl-mmio-pl1 files, units, config, state and the polkit rule.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Mikatech-dev
+
+set -euo pipefail
+
+SRC_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+if [ -r "$SRC_DIR/bin/intel-rapl-mmio-pl1-common.sh" ]; then
+  # shellcheck source=bin/intel-rapl-mmio-pl1-common.sh
+  . "$SRC_DIR/bin/intel-rapl-mmio-pl1-common.sh"
+elif [ -r /usr/local/lib/intel-rapl-mmio-pl1/common.sh ]; then
+  # shellcheck source=/dev/null
+  . /usr/local/lib/intel-rapl-mmio-pl1/common.sh
+else
+  echo "uninstall.sh: common helper not found" >&2
+  exit 1
+fi
+
+PL1_LOG_PREFIX=uninstall.sh
+pl1_resolve_sudo_user uninstall.sh
+run_as_user() { pl1_run_as_user "$@"; }
+
+echo "==> Removing login notification unit"
+if [ -S "/run/user/$TARGET_UID/bus" ]; then
+  run_as_user systemctl --user disable --now intel-rapl-mmio-pl1-report.service 2>/dev/null || true
+fi
+if [ -n "$TARGET_HOME" ]; then
+  rm -f "$TARGET_HOME/.config/systemd/user/intel-rapl-mmio-pl1-report.service"
+  rm -f "$TARGET_HOME/.config/systemd/user/graphical-session.target.wants/intel-rapl-mmio-pl1-report.service"
+fi
+if [ -S "/run/user/$TARGET_UID/bus" ]; then
+  run_as_user systemctl --user daemon-reload 2>/dev/null || true
+fi
+
+echo "==> Removing system service"
+systemctl disable --now intel-rapl-mmio-pl1.service 2>/dev/null || true
+rm -f /etc/systemd/system/multi-user.target.wants/intel-rapl-mmio-pl1.service
+rm -f /etc/systemd/system/intel-rapl-mmio-pl1.service
+systemctl daemon-reload
+
+echo "==> Removing scripts, config, polkit rule, status and state"
+rm -f /usr/local/bin/intel-rapl-mmio-pl1-fix.sh
+rm -f /usr/local/bin/intel-rapl-mmio-pl1-report.sh
+rm -f /usr/local/bin/intel-rapl-mmio-pl1-edit.sh
+rm -f /usr/local/lib/intel-rapl-mmio-pl1/common.sh
+rmdir /usr/local/lib/intel-rapl-mmio-pl1 2>/dev/null || true
+rm -f /etc/intel-rapl-mmio-pl1.conf
+rm -f /etc/polkit-1/rules.d/60-intel-rapl-mmio-pl1.rules
+rm -f /run/intel-rapl-mmio-pl1.status /run/intel-rapl-mmio-pl1.status.boot-captured
+rm -rf /run/intel-rapl-mmio-pl1
+rm -rf /var/lib/intel-rapl-mmio-pl1
+
+echo
+echo "Uninstalled. The current power limit stays applied until reboot."

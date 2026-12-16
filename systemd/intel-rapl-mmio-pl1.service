@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Mikatech-dev
+
+[Unit]
+Description=Apply Intel RAPL MMIO package long-term power limit override
+After=systemd-modules-load.service local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/intel-rapl-mmio-pl1-fix.sh
+
+[Install]
+WantedBy=multi-user.target

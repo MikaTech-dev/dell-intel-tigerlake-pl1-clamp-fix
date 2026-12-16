@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Mikatech-dev
+
+[Unit]
+Description=Report Intel RAPL MMIO package power limit status after graphical login
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=infinity
+ExecStart=/usr/local/bin/intel-rapl-mmio-pl1-report.sh
+
+[Install]
+WantedBy=graphical-session.target
