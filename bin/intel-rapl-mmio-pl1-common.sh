@@ -200,6 +200,20 @@ pl1_read_live() {
   printf '%s' "$v"
 }
 
+pl1_restore_live() {
+  local want=$1 attempt live
+  [ -n "$want" ] || return 0
+  for ((attempt = 1; attempt <= ${CPU_PL1_ATTEMPTS:-10}; attempt++)); do
+    if printf '%s\n' "$want" >"${CPU_PL1_FILE:-}" 2>/dev/null; then
+      sleep "${CPU_PL1_VERIFY_DELAY:-0}"
+      live=$(pl1_read_live) || live=""
+      [ "$live" = "$want" ] && return 0
+    fi
+    sleep "${CPU_PL1_RETRY_DELAY:-0}"
+  done
+  return 1
+}
+
 pl1_write_status() {
   local line=$1 file=$2 tmp dir=${2%/*}
   if [ -z "$file" ]; then
@@ -566,6 +580,62 @@ pl1_verify_units() {
   fi
   printf '%s\n' "${out:-systemd-analyze verify exited $rc}" >&2
   return 1
+}
+
+PL1_TX_DIR=""
+PL1_TX_BACKED=()
+PL1_TX_CREATED=()
+
+pl1_tx_begin() {
+  [ -n "$PL1_TX_DIR" ] && return 0
+  PL1_TX_DIR=$(mktemp -d) || return 1
+  PL1_TX_BACKED=()
+  PL1_TX_CREATED=()
+  return 0
+}
+
+pl1_tx_save() {
+  local path=$1 base
+  [ -n "$PL1_TX_DIR" ] || return 1
+  if [ -e "$path" ] || [ -L "$path" ]; then
+    base=$(printf '%s' "$path" | tr '/' '_')
+    cp -a -- "$path" "$PL1_TX_DIR/$base" || return 1
+    PL1_TX_BACKED+=("$path:$base")
+  else
+    PL1_TX_CREATED+=("$path")
+  fi
+  return 0
+}
+
+pl1_tx_rollback() {
+  local entry path base
+  [ -n "$PL1_TX_DIR" ] || return 0
+  for entry in "${PL1_TX_BACKED[@]}"; do
+    path=${entry%:*}
+    base=${entry##*:}
+    if [ -e "$PL1_TX_DIR/$base" ] || [ -L "$PL1_TX_DIR/$base" ]; then
+      rm -rf -- "$path" 2>/dev/null || true
+      mkdir -p -- "$(dirname "$path")" 2>/dev/null || true
+      cp -a -- "$PL1_TX_DIR/$base" "$path" 2>/dev/null || true
+    fi
+  done
+  for path in "${PL1_TX_CREATED[@]}"; do
+    [ -n "$path" ] && rm -rf -- "$path" 2>/dev/null || true
+  done
+  rm -rf -- "$PL1_TX_DIR" 2>/dev/null || true
+  PL1_TX_DIR=""
+  PL1_TX_BACKED=()
+  PL1_TX_CREATED=()
+  return 0
+}
+
+pl1_tx_commit() {
+  [ -n "$PL1_TX_DIR" ] || return 0
+  rm -rf -- "$PL1_TX_DIR" 2>/dev/null || true
+  PL1_TX_DIR=""
+  PL1_TX_BACKED=()
+  PL1_TX_CREATED=()
+  return 0
 }
 
 pl1_die() {

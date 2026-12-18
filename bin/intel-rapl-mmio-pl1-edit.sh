@@ -75,6 +75,58 @@ done
 CONF=$(pl1_resolve_config "$SCRIPT_DIR")
 pl1_load_config "$CONF" || exit 1
 
+TX_ACTIVE=0
+ROLLBACK_RUNNING=0
+PRE_LIVE=""
+PRE_SERVICE_ACTIVE=0
+
+edit_rollback() {
+  [ "$TX_ACTIVE" -eq 1 ] || return 0
+  [ "$ROLLBACK_RUNNING" -eq 1 ] && return 0
+  ROLLBACK_RUNNING=1
+  TX_ACTIVE=0
+  trap - INT TERM HUP QUIT
+  set +e
+  echo "Rolling back changes..." >&2
+  pl1_tx_rollback
+  if [ "$PRE_SERVICE_ACTIVE" -eq 1 ]; then
+    systemctl restart "$SERVICE_NAME" >/dev/null 2>&1
+  else
+    systemctl stop "$SERVICE_NAME" >/dev/null 2>&1
+  fi
+  if [ -n "$PRE_LIVE" ] && ! pl1_restore_live "$PRE_LIVE"; then
+    echo "WARNING: could not restore previous limit $(pl1_fmt_watts_ui "$PRE_LIVE"); check $CPU_PL1_FILE" >&2
+  fi
+  echo "Rollback complete." >&2
+}
+
+begin_edit_tx() {
+  pl1_tx_begin || { echo "intel-rapl-mmio-pl1-edit: cannot create rollback directory" >&2; return 1; }
+  TX_ACTIVE=1
+  PRE_LIVE=$(pl1_read_live) || PRE_LIVE=""
+  PRE_SERVICE_ACTIVE=0
+  if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then PRE_SERVICE_ACTIVE=1; fi
+  if ! pl1_tx_save "$CONF" || ! pl1_tx_save "$CPU_PL1_STATUS_FILE"; then
+    edit_rollback
+    return 1
+  fi
+  return 0
+}
+
+notify_success() {
+  local user=${SUDO_USER:-}
+  [ -n "$user" ] && [ "$user" != root ] || return 1
+  TARGET_USER=$user
+  TARGET_UID=$(id -u "$TARGET_USER" 2>/dev/null) || return 1
+  pl1_run_as_user "$SCRIPT_DIR/intel-rapl-mmio-pl1-report.sh" --notify-success >/dev/null 2>&1
+}
+
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+trap 'exit 131' QUIT
+trap 'edit_rollback' EXIT
+
 validate_target() {
   local watts=$1 max_uw
   if ! pl1_is_uint "$watts" || [ "${#watts}" -gt 9 ] || [ "$watts" -eq 0 ]; then
@@ -93,20 +145,29 @@ validate_target() {
 }
 
 do_set() {
-  local watts=$1 max_uw expected live
+  local watts=$1 expected live
   validate_target "$watts" || return 1
+  begin_edit_tx || return 1
   if ! pl1_write_config "$CONF" "$CONF" "$watts" 1 "$CPU_PL1_SAVE_ORIGINAL"; then
+    edit_rollback
     return 1
   fi
   if ! systemctl restart "$SERVICE_NAME"; then
     echo "intel-rapl-mmio-pl1-edit: failed to restart $SERVICE_NAME" >&2
+    edit_rollback
     return 1
   fi
   expected=$((watts * 1000000))
   live=$(pl1_read_live) || live=""
   if [ "$live" != "$expected" ]; then
     echo "intel-rapl-mmio-pl1-edit: limit did not verify: expected ${watts} W, got $(pl1_fmt_watts_ui "$live")" >&2
+    edit_rollback
     return 1
+  fi
+  TX_ACTIVE=0
+  pl1_tx_commit
+  if notify_success; then
+    : >"${CPU_PL1_STATUS_FILE}.success-notified" 2>/dev/null || true
   fi
   echo "Limit set to ${watts} W; fix enabled."
   return 0
@@ -126,6 +187,7 @@ do_revert() {
       return 1
       ;;
   esac
+  begin_edit_tx || return 1
   for ((attempt = 1; attempt <= CPU_PL1_ATTEMPTS; attempt++)); do
     if [ ! -r "$CPU_PL1_FILE" ] || [ ! -w "$CPU_PL1_FILE" ]; then
       reason="missing_or_unwritable:$CPU_PL1_FILE"
@@ -149,9 +211,11 @@ do_revert() {
   done
   if [ "$ok" -ne 1 ]; then
     echo "intel-rapl-mmio-pl1-edit: revert failed: $reason" >&2
+    edit_rollback
     return 1
   fi
   if ! pl1_write_config "$CONF" "$CONF" "$CPU_PL1_WATTS" 0 "$CPU_PL1_SAVE_ORIGINAL"; then
+    edit_rollback
     return 1
   fi
   if ! pl1_write_status \
@@ -159,6 +223,8 @@ do_revert() {
     "$CPU_PL1_STATUS_FILE"; then
     echo "intel-rapl-mmio-pl1-edit: warning: failed to write status file: $CPU_PL1_STATUS_FILE" >&2
   fi
+  TX_ACTIVE=0
+  pl1_tx_commit
   echo "Reverted to original limit $(pl1_fmt_watts_ui "$orig"); fix disabled."
   return 0
 }

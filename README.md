@@ -10,10 +10,10 @@ It was tested on CachyOS (Arch-based), kernel 7.3.8-1-cachyos, systemd 262, KDE 
 
 - A root systemd oneshot service writes the configured package limit to the MMIO RAPL knob at boot, reads it back and retries because the EC can undo the write.
 - The boot service can save the pre-write value so the edit helper can restore it later. It never overwrites an existing saved value.
-- A user service checks the limit at graphical login and shows a notification with Retry and Dismiss when the value is wrong. It stays silent when the value is correct or the fix is disabled.
+- A user service checks the limit at graphical login. It shows the success notification once per boot when the service applied the limit, and shows a Retry and Dismiss notification when the value is wrong. It stays silent when the value is already at target with no change or the fix is disabled.
 - Retry restarts only the helper service through a narrow polkit rule. It does not restart the machine or session.
 - An edit helper shows the detected setup and can change the target or revert to the saved original.
-- Demo mode previews the notification without changing system settings.
+- Demo mode previews the notifications without changing system settings.
 
 ## Requirements
 
@@ -21,7 +21,7 @@ It was tested on CachyOS (Arch-based), kernel 7.3.8-1-cachyos, systemd 262, KDE 
 - The sibling `constraint_0_max_power_uw` must be readable so the installer and edit helper can validate wattage.
 - systemd with a user manager and a desktop session that starts `graphical-session.target`. KDE Plasma 6 Wayland does.
 - polkit with the `org.freedesktop.systemd1.manage-units` action.
-- libnotify's `notify-send` with `--action` support (0.8.x) and a notification daemon that renders actions. KDE Plasma does.
+- libnotify's `notify-send` with `--action` and `--wait` support (0.8.x) and a notification daemon that renders actions. KDE Plasma does.
 
 If your desktop does not start `graphical-session.target`, add `/usr/local/bin/intel-rapl-mmio-pl1-report.sh` to autostart instead.
 
@@ -54,14 +54,14 @@ The saved value is stored in raw microwatts at `/var/lib/intel-rapl-mmio-pl1/ori
 
 If this boot already has 25 W applied by hand, the installer cannot see the original clamp and will not store 25 W as the original. It leaves capture pending, and the boot service saves the real pre-write value on the next boot. Rebooting before installing lets it capture 10.5 W right away.
 
-After the prompts the installer runs the test suite against the effective config, including your chosen wattage. If a check fails it prints the failure and exits without installing. If everything passes, it asks for confirmation and then writes `/etc/intel-rapl-mmio-pl1.conf`, installs the helper and scripts, saves the original when needed, installs and starts the boot service, writes the polkit rule, and enables the login unit. Failures to start the service or enable the login unit are reported with recovery steps, and the installer exits nonzero.
+After the prompts the installer runs the test suite against the effective config, including your chosen wattage. If a check fails it prints the failure and exits without installing. If everything passes, it asks for confirmation and then writes `/etc/intel-rapl-mmio-pl1.conf`, installs the helper and scripts, saves the original when needed, installs and starts the boot service, writes the polkit rule, and enables the login unit. Before the install commits, it checks the desktop notifications: the success notification waits (up to 15s before timeout and proceeding) for the window to close, and the failure notification waits for Retry or Dismiss. A failed notification check, a service failure, or an interrupt rolls back the installed files and services and restores the previous power limit.
 
 ### Installer options
 
 | Option | What it does |
 | --- | --- |
 | `--check` | Runs the environment checks and test suite without prompting or installing. |
-| `--yes`, `-y` | Skips the prompts, uses the existing target or 25 W on a first install, and agrees to save the original limit. |
+| `--yes`, `-y` | Skips the prompts and notification checks, uses the existing target or 25 W on a first install, and agrees to save the original limit. |
 | `-h`, `--help` | Prints the usage summary. |
 
 These are the only user-facing install options. The `PL1_*` environment overrides exist for the test suite and temporary installs; they are not needed for normal use.
@@ -80,10 +80,12 @@ The unit has no automatic restart or start burst limit. The retry loop lives in 
 
 | Command | What it does |
 | --- | --- |
-| `/usr/local/bin/intel-rapl-mmio-pl1-report.sh` | Runs the login check and shows the notification when the limit is wrong. |
+| `/usr/local/bin/intel-rapl-mmio-pl1-report.sh` | Runs the login check, shows a success notification after a boot-time change, and shows the failure notification when the limit is wrong. |
 | `/usr/local/bin/intel-rapl-mmio-pl1-report.sh --check` | Prints the live value and status. Exits 0 when the value matches or the fix is disabled, and exits 1 on a mismatch. |
 | `/usr/local/bin/intel-rapl-mmio-pl1-report.sh --demo` | Shows the example failure notification. Clicking Retry shows the example success notification. |
-| `/usr/local/bin/intel-rapl-mmio-pl1-report.sh --demo-success` | Shows only the example success notification. |
+| `/usr/local/bin/intel-rapl-mmio-pl1-report.sh --demo-success` | Shows only the example success notification and waits for it to close or time out after 15 seconds. |
+| `/usr/local/bin/intel-rapl-mmio-pl1-report.sh --success-check` | Shows the success notification and waits up to 15 seconds for it to close. Used by the installer. |
+| `/usr/local/bin/intel-rapl-mmio-pl1-report.sh --notify-success` | Shows the success notification without waiting. Used by the edit helper. |
 | `/usr/local/bin/intel-rapl-mmio-pl1-report.sh --help` | Prints the usage summary. |
 
 The demo commands do not read or write the power limit and do not need root.
@@ -100,7 +102,7 @@ The demo commands do not read or write the power limit and do not need root.
 | `sudo /usr/local/bin/intel-rapl-mmio-pl1-edit.sh --revert` | Writes the saved original back with retries and readback checks, disables the fix and writes a `DISABLED` status. |
 | `sudo /usr/local/bin/intel-rapl-mmio-pl1-edit.sh --help` | Prints the usage summary. |
 
-`--set` rejects a value above the platform maximum. It updates the target and enabled flag while preserving comments and other config lines. `--revert` refuses if no valid original was saved, or if the stored file is malformed or unsafe. The saved original and target stay in place after a revert, so you can enable the fix again later with `--set` or a reinstall.
+`--set` rejects a value above the platform maximum. It updates the target and enabled flag while preserving comments and other config lines, restarts the service, and shows a success notification. `--revert` refuses if no valid original was saved, or if the stored file is malformed or unsafe. If either command fails or is interrupted, it restores the previous config, status and service state, then writes the previous power limit back. The saved original and target stay in place after a revert, so you can enable the fix again later with `--set` or a reinstall.
 
 ### Service and status commands
 
@@ -178,7 +180,7 @@ Run the suite as root:
 sudo ./tests/run-tests.sh
 ```
 
-It checks the hardware knob, platform maximum, config validation and ownership, polkit, notify-send and the unit files. It then simulates the fix, report and edit scripts, including original capture and non-overwrite, disabled mode, a late or missing knob, EC readback mismatches, real Retry success and failure with a fake systemctl, invalid config, leading-zero wattage, service restart failures, and installer failure paths.
+It checks the hardware knob, platform maximum, config validation and ownership, polkit, notify-send and the unit files. It then simulates the fix, report and edit scripts, including original capture and non-overwrite, disabled mode, a late or missing knob, EC readback mismatches, real Retry success and failure with a fake systemctl, success and failure notification checks, invalid config, leading-zero wattage, service restart failures, and rollback on failures and signals during install, edit and uninstall.
 
 Installer simulations use temporary paths and fake systemctl/runuser, so they do not touch the installed system. A run inside `unshare -r` cannot prove sysfs writability; use real root for that check.
 
@@ -188,7 +190,7 @@ Installer simulations use temporary paths and fake systemctl/runuser, so they do
 sudo ./uninstall.sh
 ```
 
-Uninstall has no options. It removes the fix, report and edit scripts, the shared helper, units and enable symlinks, config file, polkit rule, status file and the `/var/lib/intel-rapl-mmio-pl1` state directory.
+Uninstall has no options. It removes the fix, report and edit scripts, the shared helper, units and enable symlinks, config file, polkit rule, status file and the `/var/lib/intel-rapl-mmio-pl1` state directory. If it fails or is interrupted before completion, it restores the files and service state it had already removed.
 
 The current limit stays applied until reboot because it is a runtime sysfs value. Restore the original with the edit helper before uninstalling if you want it back.
 

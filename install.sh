@@ -16,6 +16,13 @@ fi
 ASSUME_YES=0
 CHECK_ONLY=0
 TMP_DIR=""
+INSTALL_TX_ACTIVE=0
+ROLLBACK_RUNNING=0
+PRE_LIVE=""
+SYS_WAS_ACTIVE=0
+SYS_WAS_ENABLED=0
+USER_WAS_ACTIVE=0
+USER_WAS_ENABLED=0
 
 usage() {
   cat <<EOF
@@ -37,11 +44,18 @@ PL1_LOG_PREFIX=install.sh
 die() { pl1_die "$@"; }
 
 cleanup() {
+  if [ "$INSTALL_TX_ACTIVE" -eq 1 ]; then
+    install_rollback
+  fi
   if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
     rm -rf -- "$TMP_DIR"
   fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+trap 'exit 131' QUIT
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -100,6 +114,74 @@ pl1_load_config "$EFFECTIVE_SOURCE" || die "config check failed; nothing was ins
 DEFAULT_WATTS=$CPU_PL1_WATTS
 
 run_as_user() { pl1_run_as_user "$@"; }
+
+record_service_state() {
+  if systemctl is-active --quiet intel-rapl-mmio-pl1.service 2>/dev/null; then SYS_WAS_ACTIVE=1; fi
+  if systemctl is-enabled --quiet intel-rapl-mmio-pl1.service 2>/dev/null; then SYS_WAS_ENABLED=1; fi
+  if [ -S "$USER_BUS" ]; then
+    if run_as_user systemctl --user is-active --quiet intel-rapl-mmio-pl1-report.service 2>/dev/null; then USER_WAS_ACTIVE=1; fi
+    if run_as_user systemctl --user is-enabled --quiet intel-rapl-mmio-pl1-report.service 2>/dev/null; then USER_WAS_ENABLED=1; fi
+  fi
+}
+
+install_save_paths() {
+  local path
+  for path in \
+    "$CONF_PATH" \
+    "$LIB_DIR" \
+    "$BIN_DIR/intel-rapl-mmio-pl1-fix.sh" \
+    "$BIN_DIR/intel-rapl-mmio-pl1-report.sh" \
+    "$BIN_DIR/intel-rapl-mmio-pl1-edit.sh" \
+    "$SYSTEMD_DIR/intel-rapl-mmio-pl1.service" \
+    "$SYSTEMD_DIR/multi-user.target.wants/intel-rapl-mmio-pl1.service" \
+    "$POLKIT_DIR/60-intel-rapl-mmio-pl1.rules" \
+    "$USER_UNIT_DIR/intel-rapl-mmio-pl1-report.service" \
+    "$USER_UNIT_DIR/graphical-session.target.wants/intel-rapl-mmio-pl1-report.service" \
+    "$CPU_PL1_STATUS_FILE" \
+    "$CPU_PL1_STATUS_FILE.boot-captured" \
+    "$CPU_PL1_STATUS_FILE.success-notified" \
+    "$CPU_PL1_ORIGINAL_FILE"; do
+    pl1_tx_save "$path" || return 1
+  done
+  for path in "${CPU_PL1_ORIGINAL_FILE%/*}" "${CPU_PL1_STATUS_FILE%/*}"; do
+    if [ -n "$path" ] && [ ! -e "$path" ]; then
+      pl1_tx_save "$path" || return 1
+    fi
+  done
+}
+
+install_rollback() {
+  [ "$INSTALL_TX_ACTIVE" -eq 1 ] || return 0
+  [ "$ROLLBACK_RUNNING" -eq 1 ] && return 0
+  ROLLBACK_RUNNING=1
+  INSTALL_TX_ACTIVE=0
+  trap - INT TERM HUP QUIT
+  set +e
+  echo "Rolling back installation..." >&2
+  systemctl disable --now intel-rapl-mmio-pl1.service >/dev/null 2>&1
+  if [ -S "$USER_BUS" ]; then
+    run_as_user systemctl --user disable --now intel-rapl-mmio-pl1-report.service >/dev/null 2>&1
+  fi
+  pl1_tx_rollback
+  systemctl daemon-reload >/dev/null 2>&1
+  if [ -S "$USER_BUS" ]; then
+    run_as_user systemctl --user daemon-reload >/dev/null 2>&1
+  fi
+  if [ "$SYS_WAS_ENABLED" -eq 1 ]; then systemctl enable intel-rapl-mmio-pl1.service >/dev/null 2>&1; fi
+  if [ "$SYS_WAS_ACTIVE" -eq 1 ]; then systemctl start intel-rapl-mmio-pl1.service >/dev/null 2>&1; fi
+  if [ -S "$USER_BUS" ] && [ "$USER_WAS_ENABLED" -eq 1 ]; then
+    run_as_user systemctl --user enable intel-rapl-mmio-pl1-report.service >/dev/null 2>&1
+  fi
+  if [ -S "$USER_BUS" ] && [ "$USER_WAS_ACTIVE" -eq 1 ]; then
+    run_as_user systemctl --user start intel-rapl-mmio-pl1-report.service >/dev/null 2>&1
+  fi
+  if [ -n "$PRE_LIVE" ]; then
+    if ! pl1_restore_live "$PRE_LIVE"; then
+      echo "WARNING: could not restore the previous power limit $(pl1_fmt_watts_ui "$PRE_LIVE"); check $CPU_PL1_FILE" >&2
+    fi
+  fi
+  echo "Rollback complete." >&2
+}
 
 MAX_UW=""
 run_environment_checks() {
@@ -162,17 +244,23 @@ run_environment_checks() {
 }
 
 run_notification_check() {
-  local demo_out
+  local success_out demo_out
   if [ "$SKIP_NOTIFICATION_CHECK" != 1 ] && [ -S "$USER_BUS" ] && [ "$ASSUME_YES" -ne 1 ]; then
-    echo "==> Checking desktop notification (click Retry or Dismiss to confirm)"
+    echo "==> Checking desktop notifications (close the success notification, then click Retry or Dismiss on the failure notification)"
+    success_out=$(run_as_user "$SRC_DIR/bin/intel-rapl-mmio-pl1-report.sh" --success-check 2>&1) \
+      || die "success notification check failed: ${success_out:-notify-send error}"
+    case "$success_out" in
+      *"success notification dismissed"*) ;;
+      *) die "success notification was not closed" ;;
+    esac
     demo_out=$(run_as_user "$SRC_DIR/bin/intel-rapl-mmio-pl1-report.sh" --demo 2>&1) \
-      || die "test notification failed: ${demo_out:-notify-send error}; nothing was installed"
+      || die "failure notification check failed: ${demo_out:-notify-send error}"
     case "$demo_out" in
       *"Retry clicked"*|*"notification dismissed"*)
         echo "    notification check: ok"
         ;;
       *)
-        die "notification button was not clicked; nothing was installed"
+        die "failure notification button was not clicked"
         ;;
     esac
   fi
@@ -264,7 +352,6 @@ if [ "$SKIP_PREFLIGHT_TESTS" != 1 ]; then
   fi
   echo "All checks passed."
 fi
-run_notification_check
 
 if [ "$ASSUME_YES" -ne 1 ]; then
   if ! pl1_prompt_yes_no "Install and apply ${CHOSEN_WATTS} W?" n; then
@@ -276,6 +363,12 @@ if [ "$ASSUME_YES" -ne 1 ]; then
     exit 0
   fi
 fi
+
+pl1_tx_begin || die "cannot create rollback directory; nothing was installed"
+INSTALL_TX_ACTIVE=1
+PRE_LIVE=$(pl1_read_live) || PRE_LIVE=""
+record_service_state
+install_save_paths || die "cannot snapshot existing files; nothing was installed"
 
 FAILURES=()
 fail_step() {
@@ -369,6 +462,18 @@ else
   fail_step "could not enable login unit for $TARGET_USER; run as $TARGET_USER: systemctl --user daemon-reload && systemctl --user enable intel-rapl-mmio-pl1-report.service"
 fi
 
+if [ "${#FAILURES[@]}" -gt 0 ]; then
+  echo
+  echo "Installation completed with errors:" >&2
+  for failure in "${FAILURES[@]}"; do
+    printf '  - %s\n' "$failure" >&2
+  done
+  exit 1
+fi
+
+run_notification_check
+: >"${CPU_PL1_STATUS_FILE}.success-notified" 2>/dev/null || true
+
 echo
 echo "==> Result"
 echo "    config file : $CONF_PATH"
@@ -396,13 +501,7 @@ echo "Check limit   : $BIN_DIR/intel-rapl-mmio-pl1-report.sh --check"
 echo "Show the demo : $BIN_DIR/intel-rapl-mmio-pl1-report.sh --demo"
 echo "Change/revert : sudo $BIN_DIR/intel-rapl-mmio-pl1-edit.sh"
 
-if [ "${#FAILURES[@]}" -gt 0 ]; then
-  echo
-  echo "Installation completed with errors:" >&2
-  for failure in "${FAILURES[@]}"; do
-    printf '  - %s\n' "$failure" >&2
-  done
-  exit 1
-fi
+INSTALL_TX_ACTIVE=0
+pl1_tx_commit
 echo
 echo "Installation complete."

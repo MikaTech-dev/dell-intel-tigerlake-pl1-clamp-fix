@@ -77,6 +77,21 @@ case " $* " in
     printf '%s\n' "--action"
     exit 0
     ;;
+esac
+if [ -n "${FAKE_NOTIFY_FAIL_SUCCESS:-}" ]; then
+  case " $* " in
+    *" --wait "*) exit 1 ;;
+  esac
+fi
+if [ -n "${FAKE_NOTIFY_SLEEP_MARKER:-}" ]; then
+  case " $* " in
+    *" --wait "*)
+      : >"$FAKE_NOTIFY_SLEEP_MARKER"
+      sleep "${FAKE_NOTIFY_SLEEP_SECONDS:-10}"
+      ;;
+  esac
+fi
+case " $* " in
   *" -A "*)
     count_file=${FAKE_NOTIFY_COUNT:-}
     n=0
@@ -107,6 +122,16 @@ if [ -n "${FAKE_SYSTEMCTL_LOG:-}" ]; then
   printf '%s\n' "$*" >>"$FAKE_SYSTEMCTL_LOG"
 fi
 args=" $* "
+if [ -n "${FAKE_SYSTEMCTL_SLEEP_MATCH:-}" ]; then
+  case "$args" in
+    *"$FAKE_SYSTEMCTL_SLEEP_MATCH"*)
+      if [ -n "${FAKE_SYSTEMCTL_SLEEP_MARKER:-}" ]; then
+        : >"$FAKE_SYSTEMCTL_SLEEP_MARKER"
+      fi
+      sleep "${FAKE_SYSTEMCTL_SLEEP_SECONDS:-10}"
+      ;;
+  esac
+fi
 if [ -n "${FAKE_SYSTEMCTL_FAIL_MATCH:-}" ]; then
   case "$args" in
     *"$FAKE_SYSTEMCTL_FAIL_MATCH"*)
@@ -147,6 +172,13 @@ make_unix_socket() {
   command -v python3 >/dev/null 2>&1 || return 1
   python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "$path" 2>/dev/null || return 1
   [ -S "$path" ]
+}
+
+
+run_with_signal() {
+  local sig=$1 wait_s=$2 out=$3
+  shift 3
+  timeout -s "$sig" "$wait_s" "$@" <"${RUN_STDIN:-/dev/null}" >"$out" 2>&1
 }
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -569,10 +601,18 @@ write_fake_systemctl "$t"
 out=$(PATH="$t:$PATH" FAKE_NOTIFY_LOG="$t/nlog" FAKE_SYSTEMCTL_LOG="$t/slog" \
   CPU_PL1_CONF="$conf" "$REPORT" 2>&1)
 rc=$?
-if [ "$rc" -eq 0 ] && [ -z "$out" ] && [ ! -e "$t/nlog" ] && [ ! -e "$t/slog" ]; then
-  ok "report: already-at-limit login path is silent"
+if [ "$rc" -eq 0 ] && [ -z "$out" ] && \
+   grep -q 'CPU power limit applied' "$t/nlog" 2>/dev/null && \
+   [ -e "$status.success-notified" ] && [ ! -e "$t/slog" ]; then
+  out=$(PATH="$t:$PATH" FAKE_NOTIFY_LOG="$t/nlog" CPU_PL1_CONF="$conf" "$REPORT" 2>&1)
+  rc=$?
+  if [ "$rc" -eq 0 ] && [ -z "$out" ] && [ "$(grep -c 'CPU power limit applied' "$t/nlog")" = "1" ]; then
+    ok "report: boot success notifies once per boot"
+  else
+    bad "report: boot success notifies once per boot" "$out"
+  fi
 else
-  bad "report: already-at-limit login path is silent" "$out"
+  bad "report: boot success notifies once per boot" "$out"
 fi
 
 t=$(mktemp_dir)
@@ -605,6 +645,34 @@ if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'Retry clicked' && \
   ok "demo: Retry shows the demo success notification"
 else
   bad "demo: Retry shows the demo success notification" "$out"
+fi
+
+t=$(mktemp_dir)
+limit="$t/limit"; status="$t/status"; conf="$t/conf"
+printf '25000000\n' >"$limit"
+make_conf "$conf" 25 "$limit" "$status" 3 0 0.1
+write_fake_notify_send "$t"
+out=$(PATH="$t:$PATH" FAKE_NOTIFY_LOG="$t/nlog" CPU_PL1_CONF="$conf" "$REPORT" --success-check 2>&1)
+rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'success notification dismissed' && \
+   grep -q -- '--wait -t 15000' "$t/nlog" 2>/dev/null; then
+  ok "report: success check waits for dismissal with 15s timeout"
+else
+  bad "report: success check waits for dismissal with 15s timeout" "$out"
+fi
+
+t=$(mktemp_dir)
+limit="$t/limit"; status="$t/status"; conf="$t/conf"
+printf '25000000\n' >"$limit"
+make_conf "$conf" 25 "$limit" "$status" 3 0 0.1
+write_fake_notify_send "$t"
+out=$(PATH="$t:$PATH" FAKE_NOTIFY_LOG="$t/nlog" FAKE_NOTIFY_FAIL_SUCCESS=1 \
+  CPU_PL1_CONF="$conf" "$REPORT" --success-check 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'success notification failed'; then
+  ok "report: success check reports notify-send failure"
+else
+  bad "report: success check reports notify-send failure" "$out"
 fi
 
 t=$(mktemp_dir)
@@ -789,10 +857,12 @@ out=$(PATH="$t:$PATH" FAKE_SYSTEMCTL_LOG="$t/slog" \
   CPU_PL1_CONF="$conf" "$EDIT" --set 30 2>&1)
 rc=$?
 if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'failed to restart intel-rapl-mmio-pl1.service' && \
-   grep -q '^CPU_PL1_WATTS=30$' "$conf"; then
-  ok "edit --set reports service restart failure"
+   grep -q '^CPU_PL1_WATTS=25$' "$conf" && \
+   [ "$(cat "$limit" 2>/dev/null)" = "25000000" ] && \
+   printf '%s' "$out" | grep -q 'Rollback complete'; then
+  ok "edit --set reports service restart failure and rolls back"
 else
-  bad "edit --set reports service restart failure" "$out"
+  bad "edit --set reports service restart failure and rolls back" "$out"
 fi
 
 t=$(mktemp_dir)
@@ -968,6 +1038,46 @@ install_fixture() {
     printf '# user edit\n' >>"$t/etc/intel-rapl-mmio-pl1.conf"
   fi
   if ! make_unix_socket "$t/bus"; then
+    return 1
+  fi
+  return 0
+}
+
+
+prepare_uninstall_fixture() {
+  local t=$1
+  mkdir -p "$t/fakebin" "$t/bin" "$t/home/.config/systemd/user/graphical-session.target.wants" \
+    "$t/etc/systemd/system/multi-user.target.wants" "$t/etc/polkit-1/rules.d" \
+    "$t/usr/local/bin" "$t/usr/local/lib/intel-rapl-mmio-pl1" \
+    "$t/var/lib/intel-rapl-mmio-pl1" "$t/run/user/$TARGET_UID"
+  cp "$SRC_DIR/bin/intel-rapl-mmio-pl1-common.sh" "$t/bin/intel-rapl-mmio-pl1-common.sh"
+  sed -e "s|/etc/|$t/etc/|g" -e "s|/usr/local/|$t/usr/local/|g" \
+    -e "s|/run/|$t/run/|g" -e "s|/var/lib/|$t/var/lib/|g" \
+    "$UNINSTALL" >"$t/uninstall.sh"
+  chmod +x "$t/uninstall.sh"
+  write_fake_runuser "$t/fakebin"
+  write_fake_systemctl "$t/fakebin"
+  cat >"$t/fakebin/getent" <<EOF
+#!/bin/sh
+if [ "\$1" = passwd ] && [ "\$2" = "$TARGET_USER" ]; then
+  printf '%s\n' "$TARGET_USER:x:$TARGET_UID:$TARGET_UID::$t/home:/bin/bash"
+  exit 0
+fi
+exec /usr/bin/getent "\$@"
+EOF
+  chmod +x "$t/fakebin/getent"
+  printf 'user unit\n' >"$t/home/.config/systemd/user/intel-rapl-mmio-pl1-report.service"
+  ln -s ../intel-rapl-mmio-pl1-report.service \
+    "$t/home/.config/systemd/user/graphical-session.target.wants/intel-rapl-mmio-pl1-report.service"
+  printf 'config\n' >"$t/etc/intel-rapl-mmio-pl1.conf"
+  printf 'rule\n' >"$t/etc/polkit-1/rules.d/60-intel-rapl-mmio-pl1.rules"
+  printf 'fix\n' >"$t/usr/local/bin/intel-rapl-mmio-pl1-fix.sh"
+  printf 'report\n' >"$t/usr/local/bin/intel-rapl-mmio-pl1-report.sh"
+  printf 'edit\n' >"$t/usr/local/bin/intel-rapl-mmio-pl1-edit.sh"
+  printf 'common\n' >"$t/usr/local/lib/intel-rapl-mmio-pl1/common.sh"
+  printf 'original\n' >"$t/var/lib/intel-rapl-mmio-pl1/original-limit-uw"
+  printf 'status\n' >"$t/run/intel-rapl-mmio-pl1.status"
+  if ! make_unix_socket "$t/run/user/$TARGET_UID/bus"; then
     return 1
   fi
   return 0
@@ -1157,6 +1267,138 @@ if [ -n "$TARGET_USER" ] && id "$TARGET_USER" >/dev/null 2>&1 && \
   else
     warn "install.sh: notification check test" "cannot create test socket"
   fi
+
+  t=$(mktemp_dir)
+  if install_fixture "$t" 0; then
+    write_fake_notify_send "$t/fakebin"
+    out=$(printf '\n\ny\n' | env PATH="$t/fakebin:$PATH" SUDO_USER="$TARGET_USER" \
+      CPU_PL1_CONF="$t/etc/intel-rapl-mmio-pl1.conf" \
+      PL1_CONF_PATH="$t/etc/intel-rapl-mmio-pl1.conf" \
+      PL1_SRC_CONF="$t/src.conf" \
+      PL1_BIN_DIR="$t/bin" PL1_LIB_DIR="$t/lib" \
+      PL1_SYSTEMD_DIR="$t/systemd" PL1_POLKIT_DIR="$t/polkit" \
+      PL1_USER_UNIT_DIR="$t/user-units" PL1_USER_BUS="$t/bus" \
+      PL1_INSTALL_SKIP_CHOWN=1 PL1_SKIP_PREFLIGHT_TESTS=1 \
+      PL1_SKIP_NOTIFICATION_CHECK=0 \
+      FAKE_NOTIFY_FAIL_SUCCESS=1 FAKE_SYSTEMCTL_LOG="$t/slog" \
+      bash "$INSTALL" 2>&1)
+    rc=$?
+    if [ "$rc" -ne 0 ] && \
+       printf '%s' "$out" | grep -q 'success notification check failed' && \
+       printf '%s' "$out" | grep -q 'Rolling back installation' && \
+       grep -q 'disable --now intel-rapl-mmio-pl1.service' "$t/slog" && \
+       grep -q -- '--user disable --now intel-rapl-mmio-pl1-report.service' "$t/slog" && \
+       [ ! -e "$t/etc/intel-rapl-mmio-pl1.conf" ] && \
+       [ ! -e "$t/bin/intel-rapl-mmio-pl1-fix.sh" ] && \
+       [ ! -e "$t/lib" ] && \
+       [ ! -e "$t/systemd/intel-rapl-mmio-pl1.service" ] && \
+       [ ! -e "$t/polkit/60-intel-rapl-mmio-pl1.rules" ] && \
+       [ ! -e "$t/user-units/intel-rapl-mmio-pl1-report.service" ] && \
+       [ ! -e "$t/state" ] && \
+       [ "$(cat "$t/limit" 2>/dev/null)" = "10500000" ]; then
+      ok "install.sh: notification failure rolls back installed files and limit"
+    else
+      bad "install.sh: notification failure rolls back installed files and limit" "$out"
+    fi
+  else
+    warn "install.sh: notification rollback test" "cannot create test socket"
+  fi
+
+  for sig in INT TERM HUP QUIT; do
+    t=$(mktemp_dir)
+    if install_fixture "$t" 0; then
+      write_fake_notify_send "$t/fakebin"
+      printf '\n\ny\n' >"$t/in"
+      RUN_STDIN="$t/in" run_with_signal "$sig" 1 "$t/out" env PATH="$t/fakebin:$PATH" SUDO_USER="$TARGET_USER" \
+        CPU_PL1_CONF="$t/etc/intel-rapl-mmio-pl1.conf" \
+        PL1_CONF_PATH="$t/etc/intel-rapl-mmio-pl1.conf" \
+        PL1_SRC_CONF="$t/src.conf" \
+        PL1_BIN_DIR="$t/bin" PL1_LIB_DIR="$t/lib" \
+        PL1_SYSTEMD_DIR="$t/systemd" PL1_POLKIT_DIR="$t/polkit" \
+        PL1_USER_UNIT_DIR="$t/user-units" PL1_USER_BUS="$t/bus" \
+        PL1_INSTALL_SKIP_CHOWN=1 PL1_SKIP_PREFLIGHT_TESTS=1 \
+        PL1_SKIP_NOTIFICATION_CHECK=0 \
+        FAKE_NOTIFY_SLEEP_MARKER="$t/notify.started" FAKE_NOTIFY_SLEEP_SECONDS=2 \
+        FAKE_SYSTEMCTL_LOG="$t/slog" \
+        bash "$INSTALL"
+      rc=$?
+      out=$(cat "$t/out")
+      if [ -e "$t/notify.started" ] && [ "$rc" -ne 0 ] && \
+         printf '%s' "$out" | grep -q 'Rolling back installation' && \
+         grep -q 'disable --now intel-rapl-mmio-pl1.service' "$t/slog" && \
+         grep -q -- '--user disable --now intel-rapl-mmio-pl1-report.service' "$t/slog" && \
+         [ ! -e "$t/etc/intel-rapl-mmio-pl1.conf" ] && \
+         [ ! -e "$t/bin/intel-rapl-mmio-pl1-fix.sh" ] && \
+         [ ! -e "$t/systemd/intel-rapl-mmio-pl1.service" ] && \
+         [ ! -e "$t/state" ] && \
+         [ "$(cat "$t/limit" 2>/dev/null)" = "10500000" ]; then
+        ok "install.sh: SIG$sig rolls back installed files and limit"
+      else
+        bad "install.sh: SIG$sig rolls back installed files and limit" "rc=$rc $out"
+      fi
+    else
+      warn "install.sh: $sig interrupt rollback test" "cannot create test socket"
+    fi
+  done
+
+  for sig in INT TERM HUP QUIT; do
+    t=$(mktemp_dir)
+    limit="$t/limit"; status="$t/status"; orig="$t/original"; conf="$t/conf"
+    printf '25000000\n' >"$limit"
+    printf '35000000\n' >"$t/constraint_0_max_power_uw"
+    make_conf "$conf" 25 "$limit" "$status" 3 0 0.1 "$orig" 1 1
+    cp "$conf" "$t/conf.before"
+    write_fake_systemctl "$t"
+    run_with_signal "$sig" 1 "$t/out" env PATH="$t:$PATH" FAKE_SYSTEMCTL_LOG="$t/slog" \
+      FAKE_SYSTEMCTL_SLEEP_MATCH="restart intel-rapl-mmio-pl1.service" \
+      FAKE_SYSTEMCTL_SLEEP_MARKER="$t/restart.started" FAKE_SYSTEMCTL_SLEEP_SECONDS=2 \
+      FAKE_SYSTEMCTL_WRITE_LIMIT=30000000 FAKE_LIMIT_FILE="$limit" \
+      CPU_PL1_CONF="$conf" "$EDIT" --set 30
+    rc=$?
+    out=$(cat "$t/out")
+    if [ -e "$t/restart.started" ] && [ "$rc" -ne 0 ] && \
+       printf '%s' "$out" | grep -q 'Rolling back changes' && \
+       [ "$(grep -c '^restart intel-rapl-mmio-pl1.service$' "$t/slog" 2>/dev/null)" -ge 2 ] && \
+       cmp -s "$conf" "$t/conf.before" && \
+       [ "$(cat "$limit" 2>/dev/null)" = "25000000" ]; then
+      ok "edit --set: SIG$sig restores config and live limit"
+    else
+      bad "edit --set: SIG$sig restores config and live limit" "rc=$rc $out"
+    fi
+  done
+
+  for sig in INT TERM HUP QUIT; do
+    t=$(mktemp_dir)
+    if prepare_uninstall_fixture "$t"; then
+      unit="$t/home/.config/systemd/user/intel-rapl-mmio-pl1-report.service"
+      cp "$unit" "$t/unit.before"
+      run_with_signal "$sig" 1 "$t/out" env PATH="$t/fakebin:$PATH" \
+        SUDO_USER="$TARGET_USER" \
+        FAKE_SYSTEMCTL_SLEEP_MATCH="disable --now intel-rapl-mmio-pl1.service" \
+        FAKE_SYSTEMCTL_SLEEP_MARKER="$t/disable.started" FAKE_SYSTEMCTL_SLEEP_SECONDS=2 \
+        FAKE_SYSTEMCTL_LOG="$t/slog" \
+        bash "$t/uninstall.sh"
+      rc=$?
+      out=$(cat "$t/out")
+      if [ -e "$t/disable.started" ] && [ "$rc" -ne 0 ] && \
+         printf '%s' "$out" | grep -q 'Rolling back uninstall' && \
+         grep -q '^start intel-rapl-mmio-pl1.service$' "$t/slog" && \
+         grep -q -- '^--user start intel-rapl-mmio-pl1-report.service$' "$t/slog" && \
+         cmp -s "$unit" "$t/unit.before" && \
+         [ -f "$t/etc/intel-rapl-mmio-pl1.conf" ] && \
+         [ -f "$t/etc/polkit-1/rules.d/60-intel-rapl-mmio-pl1.rules" ] && \
+         [ -f "$t/usr/local/bin/intel-rapl-mmio-pl1-fix.sh" ] && \
+         [ -f "$t/usr/local/lib/intel-rapl-mmio-pl1/common.sh" ] && \
+         [ -f "$t/var/lib/intel-rapl-mmio-pl1/original-limit-uw" ] && \
+         [ -f "$t/run/intel-rapl-mmio-pl1.status" ]; then
+        ok "uninstall.sh: SIG$sig restores removed files and units"
+      else
+        bad "uninstall.sh: SIG$sig restores removed files and units" "rc=$rc $out"
+      fi
+    else
+      warn "uninstall.sh: $sig rollback test" "cannot create test fixture"
+    fi
+  done
 else
   warn "install.sh: isolated install tests" "need TARGET_USER, runuser and python3"
 fi

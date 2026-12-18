@@ -34,7 +34,9 @@ This is what runs at graphical login. It stays silent when the fix is disabled.
 
   --check          print the current status; exit 0 if the limit matches the target
   --demo           show the example failure notification (Retry shows success)
-  --demo-success   show only the example success notification
+  --demo-success   show the example success notification and wait for it to close
+  --success-check  show the success notification and wait for it to close
+  --notify-success show the success notification without waiting
   -h, --help       show this help
 EOF
 }
@@ -44,7 +46,7 @@ case "${1:-}" in
     usage
     exit 0
     ;;
-  ''|--run|--check|--demo|--demo-success) ;;
+  ''|--run|--check|--demo|--demo-success|--success-check|--notify-success) ;;
   *)
     usage >&2
     exit 2
@@ -87,8 +89,34 @@ failure_reason() {
 }
 
 show_success() {
-  local summary=$1 body=$2
-  notify-send -u normal -a "$APP_NAME" -i dialog-information "$summary" "$body"
+  local summary=$1 body=$2 wait=${3:-0}
+  if [ "$wait" = 1 ]; then
+    notify-send --wait -t 15000 -u normal -a "$APP_NAME" -i dialog-information "$summary" "$body"
+  else
+    notify-send -u normal -a "$APP_NAME" -i dialog-information "$summary" "$body"
+  fi
+}
+
+success_marker() {
+  printf '%s.success-notified' "$STATUS_FILE"
+}
+
+notify_boot_success() {
+  local marker
+  marker=$(success_marker)
+  case "$(status_line)" in
+    OK*changed=1*)
+      [ -e "$marker" ] && return 0
+      if show_success "CPU power limit applied" \
+        "The long-term package power limit is now ${CPU_PL1_WATTS} W."; then
+        : >"$marker" 2>/dev/null || true
+        return 0
+      fi
+      echo "intel-rapl-mmio-pl1-report: success notification failed" >&2
+      return 1
+      ;;
+  esac
+  return 0
 }
 
 show_failure() {
@@ -134,6 +162,7 @@ run_real() {
   while :; do
     live=$(current_value)
     if [ "$live" = "$LIMIT_UW" ]; then
+      notify_boot_success || return 1
       return 0
     fi
 
@@ -164,6 +193,7 @@ run_real() {
             echo "intel-rapl-mmio-pl1-report: success notification failed" >&2
             return 1
           fi
+          : >"$(success_marker)" 2>/dev/null || true
           return 0
         fi
         ;;
@@ -212,12 +242,27 @@ run_demo() {
 
 run_demo_success() {
   if show_success "Demo: CPU power limit applied" \
-    "Example: the long-term package power limit is now ${CPU_PL1_WATTS} W. No changes were made."; then
-    echo "demo: success notification sent."
+    "Example: the long-term package power limit is now ${CPU_PL1_WATTS} W. No changes were made." 1; then
+    echo "demo: success notification dismissed."
   else
     echo "intel-rapl-mmio-pl1-report: success notification failed" >&2
     return 1
   fi
+}
+
+run_success_check() {
+  if show_success "CPU power limit applied" \
+    "The long-term package power limit is now ${CPU_PL1_WATTS} W." 1; then
+    echo "success notification dismissed."
+  else
+    echo "intel-rapl-mmio-pl1-report: success notification failed" >&2
+    return 1
+  fi
+}
+
+run_notify_success() {
+  show_success "CPU power limit applied" \
+    "The long-term package power limit is now ${CPU_PL1_WATTS} W."
 }
 
 case "${1:-}" in
@@ -225,4 +270,6 @@ case "${1:-}" in
   --check) run_check ;;
   --demo) run_demo ;;
   --demo-success) run_demo_success ;;
+  --success-check) run_success_check ;;
+  --notify-success) run_notify_success ;;
 esac
